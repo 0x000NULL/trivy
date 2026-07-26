@@ -2,6 +2,8 @@ package ospkg
 
 import (
 	"context"
+	"maps"
+	"slices"
 
 	"github.com/samber/lo"
 	"golang.org/x/xerrors"
@@ -74,9 +76,43 @@ var (
 	}
 )
 
+// resolver holds the candidate drivers and providers and resolves one for a scan target.
+type resolver struct {
+	drivers   map[ftypes.OSType]driver.Driver
+	providers []driver.Provider
+}
+
+// Option configures a Detector. Options are provided for extensibility by users
+// of Trivy as a library and are not used within Trivy itself.
+type Option func(*resolver)
+
+// WithDriver registers a driver for the given OS family, overriding the default one.
+func WithDriver(family ftypes.OSType, drv driver.Driver) Option {
+	return func(r *resolver) {
+		r.drivers[family] = drv
+	}
+}
+
+// WithProvider registers an additional provider. It takes priority over the
+// built-in providers and the standard OS-specific drivers. When called multiple
+// times, the most recently registered provider is tried first.
+func WithProvider(provider driver.Provider) Option {
+	return func(r *resolver) {
+		r.providers = slices.Insert(r.providers, 0, provider)
+	}
+}
+
 // NewDetector creates a new Detector for the given scan target
-func NewDetector(target types.ScanTarget) (*Detector, error) {
-	drv, err := newDriver(target.OS.Family, target.Packages)
+func NewDetector(target types.ScanTarget, opts ...Option) (*Detector, error) {
+	r := &resolver{
+		drivers:   maps.Clone(drivers),
+		providers: slices.Clone(providers),
+	}
+	for _, opt := range opts {
+		opt(r)
+	}
+
+	drv, err := r.resolve(target.OS.Family, target.Packages)
 	if err != nil {
 		return nil, err
 	}
@@ -92,8 +128,21 @@ func (d *Detector) Detect(ctx context.Context) ([]types.DetectedVulnerability, b
 
 	eosl := !d.driver.IsSupportedVersion(ctx, d.target.OS.Family, d.target.OS.Name)
 
-	filteredPkgs := filterPkgs(ctx, d.target.Packages)
-	vulns, err := d.driver.Detect(ctx, d.target.OS.Name, d.target.Repository, filteredPkgs)
+	// gpg-pubkey does not carry a real version.
+	// Matching it against any advisory is meaningless, for every driver.
+	pkgs := lo.Filter(d.target.Packages, func(pkg ftypes.Package, _ int) bool {
+		return pkg.Name != "gpg-pubkey"
+	})
+
+	// By default, drop packages installed from third-party repositories such as EPEL or
+	// Docker: an OS vendor's advisories do not describe them. A driver whose own feed
+	// covers those packages (Echo, Seal) implements packageFilter to keep them instead.
+	filterFunc := driver.DropThirdPartyPackages
+	if f, ok := d.driver.(driver.PackageFilter); ok {
+		filterFunc = f.FilterPackages
+	}
+
+	vulns, err := d.driver.Detect(ctx, d.target.OS.Name, d.target.Repository, filterFunc(ctx, pkgs))
 	if err != nil {
 		return nil, false, xerrors.Errorf("failed detection: %w", err)
 	}
@@ -101,37 +150,16 @@ func (d *Detector) Detect(ctx context.Context) ([]types.DetectedVulnerability, b
 	return vulns, eosl, nil
 }
 
-// filterPkgs filters out packages that should not be scanned:
-//   - gpg-pubkey: doesn't use the correct version
-//   - Third-party packages: not covered by official OS security advisories
-func filterPkgs(ctx context.Context, pkgs []ftypes.Package) []ftypes.Package {
-	var skipped []string
-	filtered := lo.Filter(pkgs, func(pkg ftypes.Package, _ int) bool {
-		if pkg.Name == "gpg-pubkey" {
-			return false
-		}
-		if pkg.Repository.Class == ftypes.RepositoryClassThirdParty {
-			skipped = append(skipped, pkg.Name)
-			return false
-		}
-		return true
-	})
-	if len(skipped) > 0 {
-		log.DebugContext(ctx, "Skipping third-party packages", log.Any("packages", skipped))
-	}
-	return filtered
-}
-
-func newDriver(osFamily ftypes.OSType, pkgs []ftypes.Package) (driver.Driver, error) {
+func (r *resolver) resolve(osFamily ftypes.OSType, pkgs []ftypes.Package) (driver.Driver, error) {
 	// Try providers first
-	for _, provider := range providers {
+	for _, provider := range r.providers {
 		if d := provider(osFamily, pkgs); d != nil {
 			return d, nil
 		}
 	}
 
 	// Fall back to standard drivers
-	if d, ok := drivers[osFamily]; ok {
+	if d, ok := r.drivers[osFamily]; ok {
 		return d, nil
 	}
 
